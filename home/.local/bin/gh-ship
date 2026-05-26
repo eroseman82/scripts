@@ -59,7 +59,10 @@ OWNER=$(gh api user --jq .login)
 echo "ready to ship: $OWNER/$NAME ($VISIBILITY) from $PWD"
 
 # Pre-flight: does the repo already exist on GitHub?
-if gh repo view "$OWNER/$NAME" >/dev/null 2>&1; then
+# `gh repo view` follows rename-redirects, so we'd falsely flag a freshly-freed
+# name as taken. Hit the API and only block if the canonical full_name matches.
+existing=$(gh api "repos/$OWNER/$NAME" --jq .full_name 2>/dev/null || true)
+if [[ "$existing" == "$OWNER/$NAME" ]]; then
   echo "error: $OWNER/$NAME already exists on GitHub" >&2
   exit 1
 fi
