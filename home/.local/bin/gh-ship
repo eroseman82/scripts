@@ -1,0 +1,102 @@
+#!/usr/bin/env bash
+# gh-ship — turn the current directory into a fresh GitHub repo:
+#   git init (if needed) → initial commit (if needed) → gh repo create → push.
+#
+# Usage:
+#   gh-ship                            # private repo, named after $PWD
+#   gh-ship --public
+#   gh-ship --name custom-name
+#   gh-ship --description "what it does"
+#   gh-ship -m "Initial commit message"
+
+set -euo pipefail
+
+VISIBILITY="--private"
+NAME=""
+DESCRIPTION=""
+COMMIT_MSG="Initial commit"
+DEFAULT_BRANCH="main"
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --public)        VISIBILITY="--public"; shift ;;
+    --private)       VISIBILITY="--private"; shift ;;
+    --internal)      VISIBILITY="--internal"; shift ;;
+    --name)          NAME="$2"; shift 2 ;;
+    --description|-d) DESCRIPTION="$2"; shift 2 ;;
+    -m|--message)    COMMIT_MSG="$2"; shift 2 ;;
+    --branch)        DEFAULT_BRANCH="$2"; shift 2 ;;
+    -h|--help)       sed -n '2,11p' "$0"; exit 0 ;;
+    *) echo "unknown arg: $1" >&2; exit 2 ;;
+  esac
+done
+
+need() { command -v "$1" >/dev/null || { echo "missing dependency: $1" >&2; exit 1; }; }
+need git
+need gh
+
+# Refuse to run in dangerous locations
+case "$PWD" in
+  "$HOME"|/|/home|/root|/tmp)
+    echo "refusing to create a repo from $PWD" >&2; exit 1 ;;
+esac
+
+# Must be authenticated
+if ! gh auth status --hostname github.com >/dev/null 2>&1; then
+  echo "gh is not authenticated — run gh-install first" >&2
+  exit 1
+fi
+
+# Derive the repo name from the folder (sanitize spaces/dots)
+if [[ -z "$NAME" ]]; then
+  NAME=$(basename "$PWD" | tr ' ' '-' | tr -cd '[:alnum:]._-')
+fi
+if [[ -z "$NAME" ]]; then
+  echo "could not derive a repo name from $PWD" >&2; exit 1
+fi
+
+OWNER=$(gh api user --jq .login)
+echo "ready to ship: $OWNER/$NAME ($VISIBILITY) from $PWD"
+
+# Pre-flight: does the repo already exist on GitHub?
+if gh repo view "$OWNER/$NAME" >/dev/null 2>&1; then
+  echo "error: $OWNER/$NAME already exists on GitHub" >&2
+  exit 1
+fi
+
+# Init git if needed
+if [[ ! -d .git ]]; then
+  echo "→ git init"
+  git init -b "$DEFAULT_BRANCH" >/dev/null
+fi
+
+# If an origin already points elsewhere, bail rather than clobber
+if git remote get-url origin >/dev/null 2>&1; then
+  echo "error: 'origin' remote already exists ($(git remote get-url origin))" >&2
+  echo "       remove it first if you really want a fresh repo: git remote remove origin" >&2
+  exit 1
+fi
+
+# Ensure a commit exists
+if ! git rev-parse --verify HEAD >/dev/null 2>&1; then
+  # Make sure there's something to commit — empty dir → minimal README
+  if [[ -z "$(ls -A . 2>/dev/null | grep -v '^\.git$' || true)" ]]; then
+    echo "→ folder is empty, writing a placeholder README.md"
+    printf '# %s\n' "$NAME" > README.md
+  fi
+  echo "→ git add -A && git commit"
+  git add -A
+  git -c commit.gpgsign=false commit -m "$COMMIT_MSG" --quiet || {
+    echo "commit failed — check 'git config user.email' / 'user.name'" >&2
+    exit 1
+  }
+fi
+
+# Create the repo on GitHub and push
+echo "→ gh repo create $NAME $VISIBILITY"
+CREATE_ARGS=("$NAME" "$VISIBILITY" --source=. --remote=origin --push)
+[[ -n "$DESCRIPTION" ]] && CREATE_ARGS+=(--description "$DESCRIPTION")
+gh repo create "${CREATE_ARGS[@]}"
+
+echo
+echo "✓ shipped: https://github.com/$OWNER/$NAME"
