@@ -1,0 +1,161 @@
+#!/usr/bin/env bash
+# Dark + minimalist SDDM (sugar-candy) setup for a fresh CachyOS install.
+# Idempotent: safe to re-run; each step checks current state before acting.
+#
+# Usage:
+#   ./setup-sddm-dark-minimal.sh
+#   DEFAULT_SESSION=hyprland ./setup-sddm-dark-minimal.sh
+#   TARGET_USER=alice DEFAULT_SESSION=niri ./setup-sddm-dark-minimal.sh
+
+set -euo pipefail
+
+THEME_NAME="sugar-candy"
+THEME_DIR="/usr/share/sddm/themes/${THEME_NAME}"
+AUR_PKG="sddm-sugar-candy-git"
+DEFAULT_SESSION="${DEFAULT_SESSION:-niri}"
+TARGET_USER="${TARGET_USER:-${SUDO_USER:-$USER}}"
+
+if [ "$EUID" -eq 0 ]; then
+    echo "Run as your normal user (not root). Script will sudo when needed." >&2
+    exit 1
+fi
+
+for cmd in paru sudo sed grep find pacman tee mkdir cp; do
+    command -v "$cmd" >/dev/null 2>&1 || { echo "Missing required command: $cmd" >&2; exit 1; }
+done
+
+step() { printf '\n==> %s\n' "$*"; }
+ok()   { printf '    %s\n' "$*"; }
+
+# ----------------------------------------------------------------------------
+step "Installing ${AUR_PKG}"
+if pacman -Q "$AUR_PKG" >/dev/null 2>&1; then
+    ok "already installed"
+else
+    paru -S --noconfirm "$AUR_PKG"
+fi
+
+if [ ! -d "$THEME_DIR" ]; then
+    echo "Theme directory missing after install: $THEME_DIR" >&2
+    exit 1
+fi
+
+# ----------------------------------------------------------------------------
+step "Patching Qt5 -> Qt6 GraphicalEffects imports"
+if grep -rlq "^import QtGraphicalEffects 1\.0" "$THEME_DIR"; then
+    sudo find "$THEME_DIR" -name '*.qml' -exec \
+        sed -i 's|^import QtGraphicalEffects 1.0|import Qt5Compat.GraphicalEffects|' {} +
+    ok "patched"
+else
+    ok "already patched"
+fi
+
+# ----------------------------------------------------------------------------
+INPUT_QML="${THEME_DIR}/Components/Input.qml"
+
+step "Hiding awkward username avatar indicator"
+if grep -A1 'id: usernameIcon' "$INPUT_QML" | grep -q 'visible: false'; then
+    ok "already patched"
+else
+    sudo sed -i '/id: usernameIcon/a\                    visible: false' "$INPUT_QML"
+    ok "patched"
+fi
+
+# ----------------------------------------------------------------------------
+step "Suppressing ComboBox default contentItem (duplicate-username fix)"
+if grep -q 'contentItem: Item {}' "$INPUT_QML"; then
+    ok "already patched"
+else
+    sudo sed -i '/id: selectUser$/a\            contentItem: Item {}' "$INPUT_QML"
+    ok "patched"
+fi
+
+# ----------------------------------------------------------------------------
+step "Installing dark+minimalist theme.conf"
+
+# Best-effort: detect current monitor resolution. Falls back to 1920x1080.
+SCREEN_W=1920
+SCREEN_H=1080
+if command -v niri >/dev/null 2>&1; then
+    res=$(niri msg outputs 2>/dev/null | awk '/Current mode:/ {print $3; exit}' || true)
+    if [[ "$res" =~ ^([0-9]+)x([0-9]+) ]]; then
+        SCREEN_W="${BASH_REMATCH[1]}"; SCREEN_H="${BASH_REMATCH[2]}"
+    fi
+fi
+if [ "$SCREEN_W" = "1920" ] && command -v hyprctl >/dev/null 2>&1; then
+    res=$(hyprctl monitors 2>/dev/null | awk '/^\s+[0-9]+x[0-9]+/ {print $1; exit}' || true)
+    if [[ "$res" =~ ^([0-9]+)x([0-9]+) ]]; then
+        SCREEN_W="${BASH_REMATCH[1]}"; SCREEN_H="${BASH_REMATCH[2]}"
+    fi
+fi
+ok "screen: ${SCREEN_W}x${SCREEN_H}"
+
+if [ ! -f "${THEME_DIR}/theme.conf.orig" ]; then
+    sudo cp "${THEME_DIR}/theme.conf" "${THEME_DIR}/theme.conf.orig"
+    ok "backed up original theme.conf -> theme.conf.orig"
+fi
+
+sudo tee "${THEME_DIR}/theme.conf" >/dev/null <<EOF
+[General]
+Background=""
+DimBackgroundImage="0.0"
+ScaleImageCropped="true"
+ScreenWidth="${SCREEN_W}"
+ScreenHeight="${SCREEN_H}"
+
+FullBlur="false"
+PartialBlur="false"
+BlurRadius="0"
+
+HaveFormBackground="false"
+FormPosition="center"
+BackgroundImageHAlignment="center"
+BackgroundImageVAlignment="center"
+
+MainColor="#e0e0e0"
+AccentColor="#7aa2f7"
+BackgroundColor="#1a1a1a"
+OverrideLoginButtonTextColor="#1a1a1a"
+
+InterfaceShadowSize="0"
+InterfaceShadowOpacity="0"
+
+RoundCorners="6"
+ScreenPadding="0"
+Font="Noto Sans"
+FontSize=""
+
+ForceRightToLeft="false"
+ForceLastUser="true"
+ForcePasswordFocus="true"
+ForceHideCompletePassword="false"
+ForceHideVirtualKeyboardButton="true"
+ForceHideSystemButtons="false"
+HeaderText=""
+EOF
+ok "wrote ${THEME_DIR}/theme.conf"
+
+# ----------------------------------------------------------------------------
+step "Activating sugar-candy as the SDDM theme"
+sudo mkdir -p /etc/sddm.conf.d
+printf '[Theme]\nCurrent=%s\n' "$THEME_NAME" | sudo tee /etc/sddm.conf.d/theme.conf >/dev/null
+ok "wrote /etc/sddm.conf.d/theme.conf"
+
+# ----------------------------------------------------------------------------
+step "Setting default session = '${DEFAULT_SESSION}' for user '${TARGET_USER}'"
+if [ ! -f "/usr/share/wayland-sessions/${DEFAULT_SESSION}.desktop" ] \
+   && [ ! -f "/usr/share/xsessions/${DEFAULT_SESSION}.desktop" ]; then
+    echo "    WARN: no session file found for '${DEFAULT_SESSION}' — writing anyway."
+fi
+sudo mkdir -p /var/lib/AccountsService/users
+printf '[User]\nSession=%s\nXSession=\n' "$DEFAULT_SESSION" \
+    | sudo tee "/var/lib/AccountsService/users/${TARGET_USER}" >/dev/null
+ok "wrote /var/lib/AccountsService/users/${TARGET_USER}"
+
+# ----------------------------------------------------------------------------
+echo
+echo "Done."
+echo "Preview without rebooting:"
+echo "  sddm-greeter-qt6 --test-mode --theme ${THEME_DIR}"
+echo "Revert:"
+echo "  sudo cp ${THEME_DIR}/theme.conf.orig ${THEME_DIR}/theme.conf && sudo rm /etc/sddm.conf.d/theme.conf"
