@@ -1,0 +1,90 @@
+#!/usr/bin/env bash
+# repos — fleet sweep. Prints ONLY what needs attention; silence means all clean.
+#
+# Checks every git repo under the project roots for:
+#   dirty tree, unpushed commits, no remote, stashes
+# and flags project dirs that aren't under git at all (unclaimed work).
+#
+# Usage: repos          quick sweep (no network)
+#        repos -f       also fetch, so behind-remote shows up too
+
+set -u
+
+ROOTS=(
+  "$HOME/dotfiles"
+  "$HOME/projects"
+  "$HOME/Development"
+  "$HOME/.dev"
+)
+# Parents whose direct children should each be a repo (or live inside one)
+CLAIM_PARENTS=(
+  "$HOME/Development/web-sites"
+  "$HOME/Development/apps"
+  "$HOME/projects"
+)
+
+FETCH=0
+[ "${1:-}" = "-f" ] && FETCH=1
+
+red=$'\e[31m'; yel=$'\e[33m'; dim=$'\e[2m'; bold=$'\e[1m'; off=$'\e[0m'
+[ -t 1 ] || { red=""; yel=""; dim=""; bold=""; off=""; }
+
+issues=0
+total=0
+
+flag() { # flag <color> <path> <message>
+  printf '%s%-52s%s %s%s%s\n' "$bold" "${2/#$HOME/\~}" "$off" "$1" "$3" "$off"
+  issues=$((issues + 1))
+}
+
+# --- sweep repos ---
+while IFS= read -r gitdir; do
+  repo=$(dirname "$gitdir")
+  total=$((total + 1))
+
+  [ "$FETCH" = 1 ] && git -C "$repo" fetch -q --all 2>/dev/null
+
+  dirty=$(git -C "$repo" status --porcelain 2>/dev/null | wc -l)
+  [ "$dirty" -gt 0 ] && flag "$red" "$repo" "dirty: $dirty file(s) uncommitted"
+
+  stashes=$(git -C "$repo" stash list 2>/dev/null | wc -l)
+  [ "$stashes" -gt 0 ] && flag "$yel" "$repo" "$stashes stash(es) parked"
+
+  if [ -z "$(git -C "$repo" remote 2>/dev/null)" ]; then
+    flag "$yel" "$repo" "no remote — local-only, dies with the disk"
+  else
+    # any local branch ahead of (or missing) its upstream
+    while IFS= read -r line; do
+      branch=${line%% *}; rest=${line#* }
+      case "$rest" in
+        *"[ahead"*)   flag "$yel" "$repo" "$branch ahead of remote — unpushed" ;;
+        *"[behind"*)  flag "$yel" "$repo" "$branch behind remote" ;;
+        "(none)")     flag "$yel" "$repo" "$branch has no upstream" ;;
+      esac
+    done < <(git -C "$repo" for-each-ref --format='%(refname:short) %(upstream:track)%(if)%(upstream)%(then)%(else)(none)%(end)' refs/heads 2>/dev/null)
+  fi
+
+  extra=$(git -C "$repo" branch --list 2>/dev/null | grep -cv -E '^\*? *(main|master)$')
+  [ "$extra" -gt 0 ] && flag "$yel" "$repo" "$extra extra local branch(es) — merge or delete"
+done < <(find "${ROOTS[@]}" -maxdepth 5 -type d -name .git \
+           -not -path '*/node_modules/*' 2>/dev/null | sort)
+
+# --- unclaimed dirs: children of claim-parents with no .git at any depth inside ---
+for parent in "${CLAIM_PARENTS[@]}"; do
+  [ -d "$parent" ] || continue
+  for d in "$parent"/*/; do
+    [ -d "$d" ] || continue
+    if [ -z "$(find "$d" -maxdepth 3 -type d -name .git -not -path '*/node_modules/*' -print -quit 2>/dev/null)" ]; then
+      flag "$red" "$d" "UNCLAIMED — not under git at all"
+    fi
+  done
+done
+
+echo
+if [ "$issues" -eq 0 ]; then
+  printf '%s%d repos. All resting. Nothing needs you.%s\n' "$dim" "$total" "$off"
+else
+  printf '%s%d repos swept — %d thing(s) need attention.%s\n' "$dim" "$total" "$issues" "$off"
+fi
+[ "$FETCH" = 0 ] && printf '%s(local check only — `repos -f` also fetches to catch behind-remote)%s\n' "$dim" "$off"
+exit 0

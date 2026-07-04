@@ -1,0 +1,183 @@
+#!/usr/bin/env bash
+#
+# app-clean — safe, repeatable system cleanup for CachyOS / Arch
+#
+# What it does (5 steps). Every step removes ONLY regenerable leftovers —
+# stuff your computer made for convenience and can recreate on demand.
+# It never touches your files, your apps, your settings, or anything in use.
+#
+#   1. Trim the package cache
+#        Keeps old program installers in case you need to undo an update.
+#        Keeps the 2 newest of each, tosses the rest (was ~21 GB of junk).
+#
+#   2. Clean the AUR build cache
+#        Some apps are assembled on your machine from a recipe. This clears
+#        the leftover building scraps; the recipe re-downloads if ever needed.
+#
+#   3. Remove orphan packages
+#        Deletes helper pieces left behind after you uninstalled the program
+#        that needed them — like keeping the batteries after tossing the toy.
+#
+#   4. Prune leftover Docker junk
+#        Clears only build scraps Docker abandoned. Never touches your
+#        running containers, named images, or saved data.
+#
+#   5. Clear stale thumbnails
+#        Deletes folder-preview images you haven't viewed in a month. They
+#        regenerate the moment you open the folder again.
+#
+# Usage:  app-clean            run all 5 steps
+#         app-clean -h         show this help
+#
+# Full command output is logged to ~/.local/state/app-clean.log
+set -uo pipefail
+
+# ---------------------------------------------------------------- help -------
+if [[ "${1:-}" == "-h" || "${1:-}" == "-help" || "${1:-}" == "--help" ]]; then
+    sed -n '3,32p' "$0" | sed 's/^# \{0,1\}//'
+    exit 0
+fi
+
+# ------------------------------------------------------------- cosmetics -----
+if [[ -t 1 ]]; then
+    BOLD=$'\e[1m'; DIM=$'\e[2m'; RESET=$'\e[0m'
+    RED=$'\e[31m'; GREEN=$'\e[32m'; YELLOW=$'\e[33m'
+    BLUE=$'\e[34m'; CYAN=$'\e[36m'; MAGENTA=$'\e[35m'
+else
+    BOLD=''; DIM=''; RESET=''; RED=''; GREEN=''; YELLOW=''; BLUE=''; CYAN=''; MAGENTA=''
+fi
+SPINNER=(⠋ ⠙ ⠹ ⠸ ⠼ ⠴ ⠦ ⠧ ⠇ ⠏)
+
+LOGDIR="$HOME/.local/state"
+LOGFILE="$LOGDIR/app-clean.log"
+mkdir -p "$LOGDIR"
+: > "$LOGFILE"
+
+STEP=0
+TOTAL=5
+
+# ------------------------------------------------------------- helpers -------
+avail_kb()      { df -P / | awk 'NR==2 {print $4}'; }
+dir_size_h()    { du -sh "$1" 2>/dev/null | cut -f1 || echo "0"; }
+human_kb()      { numfmt --to=iec "$(( ${1} * 1024 ))" 2>/dev/null || echo "${1}K"; }
+
+# run_step <description> <function-name>
+# Runs the function in the background, animates a spinner, then prints a
+# ✓/✗ result plus any human-readable summary lines the function emitted.
+run_step() {
+    local desc="$1" fn="$2"
+    STEP=$((STEP + 1))
+    local tmp; tmp="$(mktemp)"
+
+    "$fn" > "$tmp" 2>> "$LOGFILE" &
+    local pid=$! i=0 n=${#SPINNER[@]}
+
+    printf '\e[?25l'  # hide cursor
+    while kill -0 "$pid" 2>/dev/null; do
+        printf '\r  %s%s%s %s[%d/%d]%s %s' \
+            "$CYAN" "${SPINNER[i]}" "$RESET" "$BOLD" "$STEP" "$TOTAL" "$RESET" "$desc"
+        i=$(( (i + 1) % n ))
+        sleep 0.1
+    done
+    wait "$pid"; local rc=$?
+    printf '\e[?25h'  # show cursor
+
+    if [[ $rc -eq 0 ]]; then
+        printf '\r  %s✓%s %s[%d/%d]%s %s\n' \
+            "$GREEN" "$RESET" "$BOLD" "$STEP" "$TOTAL" "$RESET" "$desc"
+    else
+        printf '\r  %s✗%s %s[%d/%d]%s %s %s(see log)%s\n' \
+            "$RED" "$RESET" "$BOLD" "$STEP" "$TOTAL" "$RESET" "$desc" "$DIM" "$RESET"
+    fi
+
+    while IFS= read -r line; do
+        [[ -n "$line" ]] && printf '      %s%s%s\n' "$DIM" "$line" "$RESET"
+    done < "$tmp"
+    rm -f "$tmp"
+}
+
+# --------------------------------------------------------------- steps -------
+step_pacman_cache() {
+    local before after
+    before="$(dir_size_h /var/cache/pacman/pkg)"
+    sudo paccache -rk2  >> "$LOGFILE" 2>&1   # keep 2 newest of installed pkgs
+    sudo paccache -ruk0 >> "$LOGFILE" 2>&1   # drop all versions of uninstalled
+    after="$(dir_size_h /var/cache/pacman/pkg)"
+    echo "package cache: $before → $after (kept 2 newest of each)"
+}
+
+step_aur_cache() {
+    if ! command -v paru >/dev/null 2>&1; then echo "paru not installed — skipped"; return 0; fi
+    local dir="$HOME/.cache/paru" before after
+    before="$(dir_size_h "$dir")"
+    paru -Sc --noconfirm >> "$LOGFILE" 2>&1 || true
+    after="$(dir_size_h "$dir")"
+    echo "AUR build cache: ${before:-0} → ${after:-0}"
+}
+
+step_orphans() {
+    local orphans
+    mapfile -t orphans < <(pacman -Qdtq 2>/dev/null)
+    if [[ ${#orphans[@]} -eq 0 ]]; then
+        echo "no orphan packages"
+        return 0
+    fi
+    sudo pacman -Rns --noconfirm "${orphans[@]}" >> "$LOGFILE" 2>&1
+    echo "removed ${#orphans[@]} orphan(s): ${orphans[*]}"
+}
+
+step_docker() {
+    if ! command -v docker >/dev/null 2>&1; then echo "docker not installed — skipped"; return 0; fi
+    local DK="docker"
+    docker info >/dev/null 2>&1 || DK="sudo docker"
+    if ! $DK info >/dev/null 2>&1; then echo "docker daemon not running — skipped"; return 0; fi
+    # Dangling images only (untagged). Never touches tagged images/containers/volumes.
+    local img bld
+    img="$($DK image prune -f   2>> "$LOGFILE" | grep -iE 'reclaimed' || true)"
+    bld="$($DK builder prune -f 2>> "$LOGFILE" | grep -iE 'reclaimed' || true)"
+    echo "dangling images: ${img:-nothing to reclaim}"
+    echo "build cache:     ${bld:-nothing to reclaim}"
+}
+
+step_thumbnails() {
+    local dir="$HOME/.cache/thumbnails" before after
+    if [[ ! -d "$dir" ]]; then echo "no thumbnail cache"; return 0; fi
+    before="$(dir_size_h "$dir")"
+    find "$dir" -type f -atime +30 -delete 2>/dev/null || true
+    after="$(dir_size_h "$dir")"
+    echo "thumbnail cache: $before → $after (removed files unused >30 days)"
+}
+
+# ---------------------------------------------------------------- main -------
+printf '\n%s%s  app-clean %s— safe system hygiene%s\n' "$BOLD" "$MAGENTA" "$RESET$DIM" "$RESET"
+printf '%s  %s%s\n\n' "$DIM" "$(date '+%a %d %b %Y, %H:%M')" "$RESET"
+
+# Authenticate once; keep the sudo timestamp warm for the whole run so the
+# backgrounded steps never block on a password prompt.
+printf '  %sRequesting sudo (needed for pacman/journal cleanup)…%s\n' "$YELLOW" "$RESET"
+if ! sudo -v; then
+    printf '  %s✗ sudo required — aborting.%s\n' "$RED" "$RESET"
+    exit 1
+fi
+( while kill -0 "$$" 2>/dev/null; do sudo -n true 2>/dev/null; sleep 50; done ) &
+KEEPALIVE=$!
+trap 'kill "$KEEPALIVE" 2>/dev/null; printf "\e[?25h"' EXIT
+printf '\n'
+
+START_AVAIL="$(avail_kb)"
+
+run_step "Trimming pacman package cache"     step_pacman_cache
+run_step "Cleaning AUR (paru) build cache"   step_aur_cache
+run_step "Removing orphan packages"          step_orphans
+run_step "Pruning dangling Docker data"      step_docker
+run_step "Clearing stale thumbnail cache"    step_thumbnails
+
+END_AVAIL="$(avail_kb)"
+RECLAIMED_KB=$(( END_AVAIL - START_AVAIL ))
+(( RECLAIMED_KB < 0 )) && RECLAIMED_KB=0
+
+printf '\n  %s%s──────────────────────────────────────────%s\n' "$BOLD" "$DIM" "$RESET"
+printf '  %s%s✓ Done.%s  Reclaimed %s%s%s on /  ·  log: %s%s%s\n\n' \
+    "$BOLD" "$GREEN" "$RESET" \
+    "$BOLD$GREEN" "$(human_kb "$RECLAIMED_KB")" "$RESET" \
+    "$DIM" "$LOGFILE" "$RESET"
